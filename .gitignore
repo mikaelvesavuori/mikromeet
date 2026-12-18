@@ -33,3 +33,6 @@ release/
 security/
 grype-report.json
 grant-report.txt
+
+# Astro generated types/cache
+docs/.astro/

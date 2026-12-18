@@ -223,10 +223,12 @@ function escapeHtml(text: string): string {
 }
 
 function linkify(escapedHtml: string): string {
-  return escapedHtml.replace(
-    /https?:\/\/[^\s<]+/g,
-    (url) => `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>`,
-  );
+  return escapedHtml.replace(/https?:\/\/[^\s<]+/g, (url) => {
+    // The input is already HTML-escaped, except double quotes, which must
+    // not be allowed to break out of the href attribute
+    const safeUrl = url.replace(/"/g, "%22");
+    return `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+  });
 }
 
 function formatFileSize(bytes: number): string {

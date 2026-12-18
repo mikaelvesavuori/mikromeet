@@ -298,4 +298,111 @@ describe("RoomManager", () => {
       expect(roomManager.getTotalParticipants()).toBe(2);
     });
   });
+
+  describe("password security", () => {
+    it("stores passwords as scrypt hashes, never plaintext", () => {
+      const result = roomManager.preCreateRoom({ roomId: "ABC123", password: "hunter2" });
+
+      expect(result?.roomId).toBe("ABC123");
+      const room = roomManager.getRoom("ABC123");
+      expect(room?.password).toMatch(/^scrypt:[0-9a-f]{32}:[0-9a-f]{128}$/);
+      expect(room?.password).not.toContain("hunter2");
+      expect(roomManager.validatePassword("ABC123", "hunter2")).toBe(true);
+      expect(roomManager.validatePassword("ABC123", "wrong")).toBe(false);
+    });
+
+    it("persists pre-created rooms with owner-only permissions and reloads them", async () => {
+      const { statSync, readFileSync } = await import("node:fs");
+      roomManager.preCreateRoom({ roomId: "DEF456", password: "hunter2", title: "Test" });
+
+      const stats = statSync(persistencePath);
+      expect(stats.mode & 0o777).toBe(0o600);
+
+      const persisted = JSON.parse(readFileSync(persistencePath, "utf-8"));
+      expect(persisted[0].password).toMatch(/^scrypt:/);
+
+      const reloaded = new RoomManager({ persistencePath });
+      expect(reloaded.validatePassword("DEF456", "hunter2")).toBe(true);
+      expect(reloaded.validateCreatorToken("DEF456", persisted[0].creatorToken)).toBe(true);
+    });
+
+    it("migrates legacy plaintext passwords to hashes on load", async () => {
+      const { readFileSync, writeFileSync } = await import("node:fs");
+      writeFileSync(
+        persistencePath,
+        JSON.stringify([
+          {
+            roomId: "LEG123",
+            password: "hunter2",
+            creatorToken: "legacy-token",
+            createdAt: Date.now(),
+            maxParticipants: 8,
+          },
+        ]),
+      );
+
+      const reloaded = new RoomManager({ persistencePath });
+      expect(reloaded.validatePassword("LEG123", "hunter2")).toBe(true);
+      expect(reloaded.validatePassword("LEG123", "nope")).toBe(false);
+
+      const persisted = JSON.parse(readFileSync(persistencePath, "utf-8"));
+      expect(persisted[0].password).toMatch(/^scrypt:/);
+      // Creator tokens are bearer credentials used as-is, but must survive migration
+      expect(reloaded.validateCreatorToken("LEG123", "legacy-token")).toBe(true);
+    });
+  });
+
+  describe("generated room IDs", () => {
+    it("generates unambiguous 6-character uppercase IDs", () => {
+      const generator = new RoomManager({ persistencePath, maxLatentRooms: 100 });
+      for (let i = 0; i < 20; i++) {
+        const result = generator.preCreateRoom();
+        expect(result?.roomId).toMatch(/^[A-Z2-9]{6}$/);
+        expect(result?.roomId).not.toMatch(/[01OI]/);
+      }
+    });
+  });
+
+  describe("pre-created room host assignment", () => {
+    const makeParticipant = (id: string, roomId: string): Participant => ({
+      id,
+      name: "Test User",
+      socket: { readyState: 1 } as WebSocket,
+      roomId,
+      isModerator: false,
+      isMuted: false,
+      isVideoOff: false,
+      isHandRaised: false,
+      joinedAt: Date.now(),
+    });
+
+    it("does not make a creator-less first joiner host of a pre-created room", () => {
+      roomManager.preCreateRoom({ roomId: "PRE123" });
+
+      const added = roomManager.addParticipant("PRE123", makeParticipant("p1", "PRE123"), false);
+
+      expect(added).toBe(true);
+      expect(roomManager.isModerator("PRE123", "p1")).toBe(false);
+      expect(roomManager.getRoom("PRE123")?.hostId).toBeNull();
+    });
+
+    it("makes the creator host of a pre-created room", () => {
+      roomManager.preCreateRoom({ roomId: "PRE124" });
+
+      const added = roomManager.addParticipant("PRE124", makeParticipant("p1", "PRE124"), true);
+
+      expect(added).toBe(true);
+      expect(roomManager.isModerator("PRE124", "p1")).toBe(true);
+      expect(roomManager.getRoom("PRE124")?.hostId).toBe("p1");
+    });
+
+    it("makes the first joiner host of a regular room", () => {
+      roomManager.createRoom("REG123");
+
+      roomManager.addParticipant("REG123", makeParticipant("p1", "REG123"), false);
+
+      expect(roomManager.isModerator("REG123", "p1")).toBe(true);
+      expect(roomManager.getRoom("REG123")?.hostId).toBe("p1");
+    });
+  });
 });

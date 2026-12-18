@@ -33,6 +33,34 @@ interface WebSocketLike {
   addEventListener(event: "error", callback: (error: Error) => void): void;
 }
 
+const ROOM_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_NAME_LENGTH = 40;
+const MAX_PASSWORD_LENGTH = 72;
+const MAX_CHAT_TEXT_LENGTH = 2000;
+
+function sanitizeRoomId(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!ROOM_ID_PATTERN.test(trimmed)) return null;
+  return trimmed;
+}
+
+function sanitizeName(value: unknown): string {
+  if (typeof value !== "string") return "Guest";
+  // Strip control characters, trim, and bound the length
+  const cleaned = value
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentionally stripping control characters from user input
+    .replace(/[\u0000-\u001F\u007F]/g, "")
+    .trim()
+    .slice(0, MAX_NAME_LENGTH);
+  return cleaned || "Guest";
+}
+
+function sanitizePassword(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  return value.slice(0, MAX_PASSWORD_LENGTH);
+}
+
 export class SignalingServer {
   private participants: Map<WebSocketLike, Participant> = new Map();
   private waitingParticipants: Map<WebSocketLike, WaitingParticipant> = new Map();
@@ -122,8 +150,17 @@ export class SignalingServer {
   private handleJoin(socket: WebSocketLike, message: JoinMessage): void {
     const participantId = randomUUID();
 
+    const roomId = sanitizeRoomId(message.roomId);
+    if (!roomId) {
+      this.sendError(socket, "Invalid room ID", "INVALID_ROOM_ID");
+      return;
+    }
+
+    const name = sanitizeName(message.name);
+    const password = sanitizePassword(message.password);
+
     // Check if room exists
-    const existingRoom = this.roomManager.getRoom(message.roomId);
+    const existingRoom = this.roomManager.getRoom(roomId);
 
     // If not creating a new room, the room must already exist
     if (!message.isHost && !existingRoom) {
@@ -131,35 +168,41 @@ export class SignalingServer {
       return;
     }
 
-    if (existingRoom && !this.roomManager.validatePassword(message.roomId, message.password)) {
+    if (existingRoom && !this.roomManager.validatePassword(roomId, password)) {
       this.sendError(socket, "Invalid room password", "INVALID_PASSWORD");
       return;
     }
 
     // Check if joiner has a valid creator token (bypass locked room, become host)
-    const isCreator =
-      !!message.creatorToken &&
-      this.roomManager.validateCreatorToken(message.roomId, message.creatorToken);
+    const creatorToken =
+      typeof message.creatorToken === "string" ? message.creatorToken : undefined;
+    const isCreator = !!creatorToken && this.roomManager.validateCreatorToken(roomId, creatorToken);
+
+    // Client-supplied host flag is only honored when the room does not exist yet
+    // (i.e. the client is creating it); joining an existing room as host requires
+    // either the creator token or being the first participant of a non-pre-created room
+    const grantHost = isCreator || (!!message.isHost && !existingRoom);
 
     // Check if room is locked (creator token holders bypass the waiting room)
-    if (this.roomManager.isRoomLocked(message.roomId) && !isCreator) {
+    if (this.roomManager.isRoomLocked(roomId) && !isCreator) {
       // Add to waiting room
       const waitingParticipant: WaitingParticipant = {
         id: participantId,
-        name: message.name,
+        name,
         socket: socket as unknown as WebSocket,
+        roomId,
         requestedAt: Date.now(),
       };
 
-      if (this.roomManager.addToWaitingRoom(message.roomId, waitingParticipant)) {
+      if (this.roomManager.addToWaitingRoom(roomId, waitingParticipant)) {
         this.waitingParticipants.set(socket, waitingParticipant);
 
         // Tell the joining user they are in the waiting room
         const waitingAck: WaitingRoomMessage = {
           type: "waiting-room",
-          roomId: message.roomId,
+          roomId,
           participantId: participantId,
-          name: message.name,
+          name,
           timestamp: Date.now(),
         };
         socket.send(JSON.stringify(waitingAck));
@@ -167,13 +210,13 @@ export class SignalingServer {
         // Notify moderators
         const waitingMessage: WaitingRoomMessage = {
           type: "waiting-room",
-          roomId: message.roomId,
+          roomId,
           participantId: participantId,
-          name: message.name,
+          name,
           timestamp: Date.now(),
         };
 
-        const participants = this.roomManager.getParticipants(message.roomId);
+        const participants = this.roomManager.getParticipants(roomId);
         for (const p of participants) {
           if (p.isModerator && p.socket.readyState === 1) {
             p.socket.send(JSON.stringify(waitingMessage));
@@ -186,15 +229,15 @@ export class SignalingServer {
     }
 
     // Ensure room exists with password if provided
-    if (message.password && !existingRoom) {
-      this.roomManager.createRoom(message.roomId, { password: message.password });
+    if (password && !existingRoom) {
+      this.roomManager.createRoom(roomId, { password });
     }
 
     const participant: Participant = {
       id: participantId,
-      name: message.name,
+      name,
       socket: socket as unknown as WebSocket,
-      roomId: message.roomId,
+      roomId,
       isModerator: false,
       isMuted: false,
       isVideoOff: false,
@@ -202,21 +245,17 @@ export class SignalingServer {
       joinedAt: Date.now(),
     };
 
-    const added = this.roomManager.addParticipant(
-      message.roomId,
-      participant,
-      message.isHost || isCreator,
-    );
+    const added = this.roomManager.addParticipant(roomId, participant, grantHost);
 
     if (!added) {
       this.sendError(socket, "Room is full", "ROOM_FULL");
       return;
     }
 
-    // Creator token holders always become host/moderator;
-    // also ensure first participant is always host (handles race conditions)
-    const room = this.roomManager.getRoom(message.roomId);
-    if (room && (isCreator || room.participants.size === 1)) {
+    // Creator token holders always become host/moderator; the first participant
+    // of a non-pre-created room becomes host (handles race conditions)
+    const room = this.roomManager.getRoom(roomId);
+    if (room && (grantHost || (room.participants.size === 1 && !room.isPreCreated))) {
       room.hostId = participant.id;
       participant.isModerator = true;
     }
@@ -229,28 +268,25 @@ export class SignalingServer {
     );
     const joinNotification: ParticipantJoinedMessage = {
       type: "participant-joined",
-      roomId: message.roomId,
+      roomId,
       participantId,
-      name: message.name,
+      name,
       isModerator: participant.isModerator,
       isMuted: participant.isMuted,
       isVideoOff: participant.isVideoOff,
       timestamp: Date.now(),
     };
-    this.roomManager.broadcast(message.roomId, joinNotification, participantId);
+    this.roomManager.broadcast(roomId, joinNotification, participantId);
 
     // Also send to the joining participant themselves so they know they're the moderator
     socket.send(JSON.stringify(joinNotification));
 
     // Send existing participants to the new joiner
-    const existingParticipants = this.roomManager.getOtherParticipants(
-      message.roomId,
-      participantId,
-    );
+    const existingParticipants = this.roomManager.getOtherParticipants(roomId, participantId);
     for (const existing of existingParticipants) {
       const existingJoinMessage: ParticipantJoinedMessage = {
         type: "participant-joined",
-        roomId: message.roomId,
+        roomId,
         participantId: existing.id,
         name: existing.name,
         isModerator: existing.isModerator,
@@ -282,22 +318,9 @@ export class SignalingServer {
       };
       this.roomManager.broadcast(participant.roomId, leaveMessage);
     } else if (waitingParticipant) {
-      const roomId = this.findRoomForWaitingParticipant(waitingParticipant.id);
-      if (roomId) {
-        this.roomManager.rejectFromWaitingRoom(roomId, waitingParticipant.id);
-      }
+      this.roomManager.rejectFromWaitingRoom(waitingParticipant.roomId, waitingParticipant.id);
       this.waitingParticipants.delete(socket);
     }
-  }
-
-  // Helper method to find which room a waiting participant is in
-  private findRoomForWaitingParticipant(participantId: string): string | null {
-    for (const [roomId, room] of this.roomManager.getRoomIdsAndRooms()) {
-      if (room.waitingRoom.has(participantId)) {
-        return roomId;
-      }
-    }
-    return null;
   }
 
   private requireParticipant(socket: WebSocketLike): Participant | null {
@@ -325,8 +348,19 @@ export class SignalingServer {
     const participant = this.requireParticipant(socket);
     if (!participant) return;
 
+    const text = typeof message.text === "string" ? message.text : "";
+    if (!text.trim()) {
+      this.sendError(socket, "Chat message cannot be empty", "INVALID_CHAT_MESSAGE");
+      return;
+    }
+    if (text.length > MAX_CHAT_TEXT_LENGTH) {
+      this.sendError(socket, "Chat message is too long", "CHAT_MESSAGE_TOO_LONG");
+      return;
+    }
+
     const chatMessage: ChatMessage = {
       ...message,
+      text,
       participantId: participant.id,
       timestamp: Date.now(),
     };
@@ -432,7 +466,8 @@ export class SignalingServer {
     const participant = this.requireParticipant(socket);
     if (!participant) return;
 
-    const reaction = message.reaction.trim().slice(0, 8);
+    const reaction =
+      typeof message.reaction === "string" ? message.reaction.trim().slice(0, 8) : "";
     if (!reaction) {
       this.sendError(socket, "Reaction cannot be empty", "INVALID_REACTION");
       return;
@@ -551,6 +586,13 @@ export class SignalingServer {
     const participant = this.requireModerator(socket, "Only moderators can admit users");
     if (!participant) return;
 
+    // Don't remove anyone from the waiting room if there is no capacity
+    const room = this.roomManager.getRoom(participant.roomId);
+    if (room && room.participants.size >= room.maxParticipants) {
+      this.sendError(socket, "Room is full", "ROOM_FULL");
+      return;
+    }
+
     const waitingParticipant = this.roomManager.admitFromWaitingRoom(
       participant.roomId,
       message.targetId,
@@ -570,7 +612,13 @@ export class SignalingServer {
         joinedAt: Date.now(),
       };
 
-      this.roomManager.addParticipant(participant.roomId, newParticipant);
+      const added = this.roomManager.addParticipant(participant.roomId, newParticipant);
+      if (!added) {
+        // Capacity changed between check and add — return them to the waiting room
+        this.roomManager.addToWaitingRoom(participant.roomId, waitingParticipant);
+        this.sendError(socket, "Room is full", "ROOM_FULL");
+        return;
+      }
       const socketKey = waitingParticipant.socket as unknown as WebSocketLike;
       this.participants.set(socketKey, newParticipant);
       this.waitingParticipants.delete(socketKey);

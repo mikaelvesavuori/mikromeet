@@ -3,9 +3,9 @@ FROM node:24-alpine AS builder
 
 WORKDIR /app
 
-# Copy package files
+# Copy package files (skip the docs workspace — it's not needed to build the app)
 COPY package*.json ./
-RUN npm ci
+RUN npm ci --workspaces=false
 
 # Copy source code
 COPY . .
@@ -18,13 +18,12 @@ FROM node:24-alpine AS production
 
 WORKDIR /app
 
-# Copy package files
+# The API bundle is self-contained (all dependencies are inlined at build time;
+# it only uses Node.js builtins), so no npm ci is needed in production.
 COPY package*.json ./
-RUN npm ci --only=production
 
 # Copy built files from builder
 COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/static ./static
 
 # Create non-root user
 RUN addgroup -g 1001 -S nodejs

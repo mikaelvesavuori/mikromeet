@@ -1165,7 +1165,16 @@ class MikroMeetApp {
   }
 
   private generateRoomId(): string {
-    return Math.random().toString(36).substring(2, 8).toUpperCase();
+    // Unambiguous alphabet (no 0/O, 1/I), cryptographically random
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    const randomValues = new Uint32Array(6);
+    crypto.getRandomValues(randomValues);
+
+    let id = "";
+    for (const value of randomValues) {
+      id += alphabet[value % alphabet.length];
+    }
+    return id;
   }
 
   private getErrorMessage(error: unknown): string {

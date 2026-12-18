@@ -46,6 +46,7 @@ export interface WaitingParticipant {
   id: string;
   name: string;
   socket: WebSocket;
+  roomId: string;
   requestedAt: number;
 }
 

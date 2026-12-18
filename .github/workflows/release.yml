@@ -13,10 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 25
           cache: npm
@@ -35,13 +35,13 @@ jobs:
           echo "Version: $VERSION"
 
       - name: Install Syft
-        run: curl -sSfL https://get.anchore.io/syft | sudo sh -s -- -b /usr/local/bin
+        run: curl -sSfL https://get.anchore.io/syft | sudo sh -s -- -b /usr/local/bin v1.58.0
 
       - name: Install Grype
-        run: curl -sSfL https://get.anchore.io/grype | sudo sh -s -- -b /usr/local/bin
+        run: curl -sSfL https://get.anchore.io/grype | sudo sh -s -- -b /usr/local/bin v0.124.0
 
       - name: Install Grant
-        run: curl -sSfL https://get.anchore.io/grant | sudo sh -s -- -b /usr/local/bin
+        run: curl -sSfL https://get.anchore.io/grant | sudo sh -s -- -b /usr/local/bin v0.8.1
 
       - name: Generate SBOM
         run: npm run sbom
@@ -56,7 +56,7 @@ jobs:
         run: npm run release:assets -- "${{ steps.version.outputs.version }}"
 
       - name: Upload GitHub workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: mikromeet-release-${{ steps.version.outputs.version }}
           path: release/*.zip

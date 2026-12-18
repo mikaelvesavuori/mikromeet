@@ -1,6 +1,6 @@
 {
   "name": "mikromeet",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Ultralight video meeting tool",
   "license": "MIT",
   "author": "Mikael Vesavuori",
@@ -26,7 +26,6 @@
   },
   "scripts": {
     "build": "npm run clean && node build.mjs",
-    "assets": "node ../../scripts/generate-product-icons.mjs --product mikromeet",
     "build:assets": "node build.mjs --assets",
     "build:client": "node build.mjs --app",
     "build:css": "node build.mjs --css",
@@ -64,15 +63,15 @@
     "verify": "npm run lint && npm run typecheck && npm run test && npm run build && npm run docs:build",
     "release:assets": "node scripts/create-release-assets.mjs",
     "precommit": "npm run lint && npm run typecheck && npm run test",
-    "docs:install": "npm --prefix docs ci"
+    "docs:install": "npm ci"
   },
   "devDependencies": {
     "@biomejs/biome": "2.4.15",
     "@types/node": "25",
     "@vitest/coverage-v8": "4",
-    "concurrently": "latest",
-    "esbuild": "latest",
-    "happy-dom": "latest",
+    "concurrently": "^10.1.0",
+    "esbuild": "^0.28.2",
+    "happy-dom": "^21.0.4",
     "html-minifier-terser": "7",
     "http-server": "14",
     "husky": "9.1.7",

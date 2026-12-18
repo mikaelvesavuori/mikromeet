@@ -70,7 +70,10 @@ describe("RoomManager Integration Tests", () => {
         maxParticipants: 4,
       });
 
-      expect(room.password).toBe("secret");
+      // Passwords are stored as scrypt hashes, never in plaintext
+      expect(room.password).not.toBe("secret");
+      expect(room.password).toMatch(/^scrypt:[0-9a-f]+:[0-9a-f]+$/);
+      expect(roomManager.validatePassword("test-room", "secret")).toBe(true);
       expect(room.maxParticipants).toBe(4);
     });
 
@@ -223,6 +226,7 @@ describe("RoomManager Integration Tests", () => {
         id: "wp1",
         name: "Waiting User",
         socket: socket as unknown as MockWebSocket,
+        roomId: "test-room",
         requestedAt: Date.now(),
       };
 
@@ -238,6 +242,7 @@ describe("RoomManager Integration Tests", () => {
         id: "wp1",
         name: "Waiting User",
         socket: socket as unknown as MockWebSocket,
+        roomId: "test-room",
         requestedAt: Date.now(),
       };
 
@@ -255,6 +260,7 @@ describe("RoomManager Integration Tests", () => {
         id: "wp1",
         name: "Waiting User",
         socket: socket as unknown as MockWebSocket,
+        roomId: "test-room",
         requestedAt: Date.now(),
       };
 
@@ -372,7 +378,7 @@ describe("RoomManager Integration Tests", () => {
       expect(stats.totalRooms).toBe(2);
       expect(stats.totalParticipants).toBe(1);
       expect(stats.peakParticipants).toBe(1);
-      expect(stats.version).toBe("1.0.0");
+      expect(stats.version).toBe("1.1.0");
       expect(stats.uptime).toBeGreaterThanOrEqual(0);
     });
   });

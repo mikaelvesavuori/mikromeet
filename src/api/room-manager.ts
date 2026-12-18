@@ -1,5 +1,5 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes, randomInt, randomUUID, scryptSync, timingSafeEqual } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
 import type {
@@ -10,6 +10,43 @@ import type {
   ServerStats,
   WaitingParticipant,
 } from "./types.js";
+
+const PASSWORD_HASH_PREFIX = "scrypt";
+const SCRYPT_KEY_LENGTH = 64;
+
+export function hashPassword(password: string): string {
+  const salt = randomBytes(16);
+  const derived = scryptSync(password, salt, SCRYPT_KEY_LENGTH);
+  return `${PASSWORD_HASH_PREFIX}:${salt.toString("hex")}:${derived.toString("hex")}`;
+}
+
+export function verifyPasswordHash(password: string | undefined, stored: string): boolean {
+  if (password === undefined) return false;
+
+  const parts = stored.split(":");
+  if (parts.length === 3 && parts[0] === PASSWORD_HASH_PREFIX) {
+    const salt = Buffer.from(parts[1] as string, "hex");
+    const expected = Buffer.from(parts[2] as string, "hex");
+    if (expected.length !== SCRYPT_KEY_LENGTH) return false;
+    const derived = scryptSync(password, salt, SCRYPT_KEY_LENGTH);
+    return timingSafeEqual(derived, expected);
+  }
+
+  // Legacy plaintext values (migrated to hashed values on load)
+  const a = Buffer.from(password);
+  const b = Buffer.from(stored);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function isPasswordHash(value: string): boolean {
+  return value.startsWith(`${PASSWORD_HASH_PREFIX}:`);
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufferA = Buffer.from(a);
+  const bufferB = Buffer.from(b);
+  return bufferA.length === bufferB.length && timingSafeEqual(bufferA, bufferB);
+}
 
 export class RoomManager {
   private rooms: Map<string, Room> = new Map();
@@ -40,7 +77,7 @@ export class RoomManager {
       id: roomId,
       participants: new Map(),
       waitingRoom: new Map(),
-      password: config?.password,
+      password: config?.password ? hashPassword(config.password) : undefined,
       isLocked: false,
       hostId: null,
       createdAt: Date.now(),
@@ -83,7 +120,7 @@ export class RoomManager {
       id: roomId,
       participants: new Map(),
       waitingRoom: new Map(),
-      password: options?.password,
+      password: options?.password ? hashPassword(options.password) : undefined,
       isLocked: false,
       hostId: null,
       createdAt: Date.now(),
@@ -110,7 +147,7 @@ export class RoomManager {
   validateCreatorToken(roomId: string, token: string): boolean {
     const room = this.rooms.get(roomId);
     if (!room?.creatorToken) return false;
-    return room.creatorToken === token;
+    return timingSafeStringEqual(room.creatorToken, token);
   }
 
   private getLatentRoomCount(): number {
@@ -124,7 +161,19 @@ export class RoomManager {
   }
 
   private generateRoomId(): string {
-    return randomUUID().split("-")[0];
+    // Unambiguous alphabet (no 0/O, 1/I) that matches the client-side validation rules
+    const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+    for (let attempt = 0; attempt < 20; attempt++) {
+      let id = "";
+      for (let i = 0; i < 6; i++) {
+        id += alphabet[randomInt(alphabet.length)];
+      }
+      if (!this.rooms.has(id)) return id;
+    }
+
+    // Practically unreachable, but never return an unusable ID
+    return randomUUID().replace(/-/g, "").slice(0, 6).toUpperCase();
   }
 
   private loadPreCreatedRooms(): void {
@@ -133,15 +182,24 @@ export class RoomManager {
       const data = readFileSync(this.persistencePath, "utf-8");
       const rooms: PreCreatedRoomData[] = JSON.parse(data);
 
+      let needsRepersist = false;
+
       for (const roomData of rooms) {
         // Skip rooms that have exceeded the latent max age
         if (Date.now() - roomData.createdAt > this.latentRoomMaxAgeMs) continue;
+
+        // Migrate legacy plaintext passwords to hashed values at rest
+        let password = roomData.password;
+        if (password && !isPasswordHash(password)) {
+          password = hashPassword(password);
+          needsRepersist = true;
+        }
 
         const room: Room = {
           id: roomData.roomId,
           participants: new Map(),
           waitingRoom: new Map(),
-          password: roomData.password,
+          password,
           isLocked: false,
           hostId: null,
           createdAt: roomData.createdAt,
@@ -154,6 +212,8 @@ export class RoomManager {
         };
         this.rooms.set(roomData.roomId, room);
       }
+
+      if (needsRepersist) this.persistPreCreatedRooms();
     } catch {
       // File doesn't exist or is invalid — start fresh
     }
@@ -179,9 +239,14 @@ export class RoomManager {
     try {
       const dir = dirname(this.persistencePath);
       if (!existsSync(dir)) {
-        mkdirSync(dir, { recursive: true });
+        mkdirSync(dir, { recursive: true, mode: 0o700 });
       }
-      writeFileSync(this.persistencePath, JSON.stringify(preCreated, null, 2));
+      // Write to a temporary file and rename atomically so a crash mid-write
+      // cannot corrupt the persisted rooms file. The file contains bearer
+      // credentials (creator tokens), so keep it readable only by the owner.
+      const tempPath = `${this.persistencePath}.${process.pid}.tmp`;
+      writeFileSync(tempPath, JSON.stringify(preCreated, null, 2), { mode: 0o600 });
+      renameSync(tempPath, this.persistencePath);
     } catch (error) {
       console.error("Failed to persist pre-created rooms:", error);
     }
@@ -197,7 +262,7 @@ export class RoomManager {
     const room = this.rooms.get(roomId);
     if (!room) return true; // Room doesn't exist yet, will be created
     if (!room.password) return true; // No password required
-    return room.password === password;
+    return verifyPasswordHash(password, room.password);
   }
 
   addToWaitingRoom(roomId: string, participant: WaitingParticipant): boolean {
@@ -238,8 +303,9 @@ export class RoomManager {
       return false;
     }
 
-    // First participant becomes host
-    if (room.participants.size === 0 || isHost) {
+    // First participant becomes host, unless the room is pre-created and
+    // waiting for its creator (host privileges require the creator token)
+    if (isHost || (room.participants.size === 0 && !room.isPreCreated)) {
       room.hostId = participant.id;
       participant.isModerator = true;
     }
@@ -357,15 +423,8 @@ export class RoomManager {
       totalParticipants: this.getTotalParticipants(),
       peakParticipants: this.peakParticipants,
       uptime: Date.now() - this.startTime,
-      version: "1.0.0",
+      version: "1.1.0",
     };
-  }
-
-  // Get all room IDs and rooms for iteration
-  *getRoomIdsAndRooms(): Generator<[string, Room]> {
-    for (const [roomId, room] of this.rooms.entries()) {
-      yield [roomId, room];
-    }
   }
 
   // Clean up abandoned rooms (no participants for a while)

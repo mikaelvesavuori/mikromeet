@@ -1,0 +1,30 @@
+# Version control
+.git
+.github
+.husky
+
+# Dependencies and build output (rebuilt inside the image)
+node_modules
+dist
+docs/node_modules
+
+# Tests and coverage
+tests
+coverage
+
+# Local environment and runtime data
+.env
+data
+*.log
+
+# Release and security reports
+security
+release
+mikromeet-release
+*.zip
+
+# OS / editor junk
+.DS_Store
+
+# Documentation site is not needed for the image
+docs

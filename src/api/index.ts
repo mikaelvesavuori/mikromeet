@@ -28,10 +28,21 @@ const signalingServer = new SignalingServer(roomManager);
 const connectionAttempts = new Map<string, number[]>();
 const RATE_LIMIT_WINDOW = 60000; // 1 minute
 const MAX_CONNECTIONS_PER_WINDOW = 10;
+
+// Active WebSocket connections, used for heartbeat liveness checks
+const activeConnections = new Set<WebSocketConnection>();
 const MAX_WEBSOCKET_BUFFER_SIZE = 1024 * 1024; // 1MB max buffer size
+const MAX_HTTP_BODY_SIZE = 16 * 1024; // 16KB — the room creation payload is tiny
+const WS_OPCODE_TEXT = 0x1;
+const WS_OPCODE_CLOSE = 0x8;
+const WS_OPCODE_PING = 0x9;
+const WS_OPCODE_PONG = 0xa;
+const HEARTBEAT_INTERVAL_MS = 30_000;
+const HEARTBEAT_TIMEOUT_MS = 65_000; // ~2 missed heartbeats
 
 class WebSocketConnection extends EventTarget {
   public readyState: number;
+  public lastActivityAt = Date.now();
   public static CONNECTING = 0;
   public static OPEN = 1;
   public static CLOSING = 2;
@@ -46,6 +57,8 @@ class WebSocketConnection extends EventTarget {
     this.readyState = WebSocketConnection.OPEN;
 
     socket.on("data", (data: Buffer) => {
+      this.lastActivityAt = Date.now();
+
       // Protect against buffer overflow attacks
       if (this.buffer.length + data.length > MAX_WEBSOCKET_BUFFER_SIZE) {
         console.warn("WebSocket buffer overflow detected, closing connection");
@@ -117,13 +130,31 @@ class WebSocketConnection extends EventTarget {
     if (data.length < totalLength) return null;
 
     // Handle close frame
-    if (opcode === 8) {
+    if (opcode === WS_OPCODE_CLOSE) {
       this.close();
       return { message: null, consumed: totalLength };
     }
 
+    // Ping from the client — reply with a pong carrying the same payload
+    if (opcode === WS_OPCODE_PING) {
+      const payload = Buffer.from(data.subarray(offset, totalLength));
+      if (masked) {
+        const mask = data.subarray(offset - 4, offset);
+        for (let i = 0; i < payload.length; i++) {
+          payload[i] = payload[i]! ^ mask[i % 4]!;
+        }
+      }
+      this.sendFrame(WS_OPCODE_PONG, payload);
+      return { message: null, consumed: totalLength };
+    }
+
+    // Pong frames need no action — activity was already recorded on receipt
+    if (opcode === WS_OPCODE_PONG) {
+      return { message: null, consumed: totalLength };
+    }
+
     // Only handle text frames for now
-    if (opcode !== 1) {
+    if (opcode !== WS_OPCODE_TEXT) {
       return { message: null, consumed: totalLength };
     }
 
@@ -139,24 +170,23 @@ class WebSocketConnection extends EventTarget {
     return { message: payload.toString("utf-8"), consumed: totalLength };
   }
 
-  send(data: string): void {
+  private sendFrame(opcode: number, payload: Buffer): void {
     if (this.readyState !== WebSocketConnection.OPEN) return;
 
-    const payload = Buffer.from(data, "utf-8");
     let frame: Buffer;
 
     if (payload.length < 126) {
       frame = Buffer.allocUnsafe(2);
-      frame[0] = 0x81;
+      frame[0] = 0x80 | opcode;
       frame[1] = payload.length;
     } else if (payload.length < 65536) {
       frame = Buffer.allocUnsafe(4);
-      frame[0] = 0x81;
+      frame[0] = 0x80 | opcode;
       frame[1] = 126;
       frame.writeUInt16BE(payload.length, 2);
     } else {
       frame = Buffer.allocUnsafe(10);
-      frame[0] = 0x81;
+      frame[0] = 0x80 | opcode;
       frame[1] = 127;
       frame.writeBigUInt64BE(BigInt(payload.length), 2);
     }
@@ -164,10 +194,26 @@ class WebSocketConnection extends EventTarget {
     this.socket.write(Buffer.concat([frame, payload]));
   }
 
+  send(data: string): void {
+    this.sendFrame(WS_OPCODE_TEXT, Buffer.from(data, "utf-8"));
+  }
+
+  ping(): void {
+    this.sendFrame(WS_OPCODE_PING, Buffer.alloc(0));
+  }
+
   close(): void {
     if (this.readyState === WebSocketConnection.CLOSED) return;
+    if (this.readyState === WebSocketConnection.OPEN) {
+      this.sendFrame(WS_OPCODE_CLOSE, Buffer.alloc(0));
+    }
     this.readyState = WebSocketConnection.CLOSING;
     this.socket.end();
+  }
+
+  terminate(): void {
+    this.readyState = WebSocketConnection.CLOSED;
+    this.socket.destroy();
   }
 }
 
@@ -251,6 +297,10 @@ function handleWebSocketUpgrade(req: IncomingMessage, socket: Duplex, _head: Buf
   socket.write(response);
 
   const ws = new WebSocketConnection(socket);
+  activeConnections.add(ws);
+  ws.addEventListener("close", () => {
+    activeConnections.delete(ws);
+  });
   signalingServer.handleConnection(ws as unknown as WebSocket);
 }
 
@@ -280,7 +330,7 @@ const requestHandler = (req: IncomingMessage, res: ServerResponse) => {
       res.end(
         JSON.stringify({
           name: "MikroMeet API",
-          version: "1.0.0",
+          version: "1.1.0",
           endpoints: {
             health: "/health",
             config: "/config",
@@ -323,11 +373,33 @@ const requestHandler = (req: IncomingMessage, res: ServerResponse) => {
         return;
       }
 
+      const contentLength = Number(req.headers["content-length"] ?? 0);
+      if (contentLength > MAX_HTTP_BODY_SIZE) {
+        res.writeHead(413, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Request body too large" }));
+        return;
+      }
+
       let body = "";
+      let bodyBytes = 0;
+      let bodyTooLarge = false;
       req.on("data", (chunk: Buffer) => {
+        if (bodyTooLarge) return;
+        bodyBytes += chunk.length;
+        if (bodyBytes > MAX_HTTP_BODY_SIZE) {
+          bodyTooLarge = true;
+          res.writeHead(413, {
+            "Content-Type": "application/json",
+            // Close the connection — the unread request body would corrupt keep-alive framing
+            Connection: "close",
+          });
+          res.end(JSON.stringify({ error: "Request body too large" }));
+          return;
+        }
         body += chunk.toString();
       });
       req.on("end", () => {
+        if (bodyTooLarge) return;
         try {
           const options = body ? JSON.parse(body) : {};
           const scheduledStart = parseOptionalTimestamp(options.scheduledStart);
@@ -437,6 +509,21 @@ process.on("SIGINT", () => {
     process.exit(0);
   });
 });
+
+// Heartbeat: ping clients periodically and terminate connections that go silent
+// (e.g. half-open TCP connections from crashed/dormant clients)
+setInterval(() => {
+  const now = Date.now();
+  for (const ws of activeConnections) {
+    if (now - ws.lastActivityAt > HEARTBEAT_TIMEOUT_MS) {
+      console.warn("Terminating unresponsive WebSocket connection");
+      ws.terminate();
+      activeConnections.delete(ws);
+      continue;
+    }
+    ws.ping();
+  }
+}, HEARTBEAT_INTERVAL_MS);
 
 // Periodic cleanup of rate limit data
 setInterval(() => {
